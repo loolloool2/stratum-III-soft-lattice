@@ -683,6 +683,36 @@ function resize(){
 }
 addEventListener('resize',resize);
 
+const fistFingers=['index','middle','ring','pinky'];
+const handJoints=['wrist','thumb-tip',...fistFingers.flatMap(finger=>[
+  finger+'-finger-phalanx-proximal', finger+'-finger-phalanx-intermediate',
+  finger+'-finger-phalanx-distal', finger+'-finger-tip'
+])];
+
+function positionHand(frame,space,hand,joints){
+  for(const name of handJoints){
+    const joint=hand.get(name);
+    const pose=joint&&frame.getJointPose?.(joint,space);
+    if(!pose)return false;
+    joints[name].copy(pose.transform.position);
+  }
+  return true;
+}
+
+function readFist(joints,wasClosed){
+  let curled=0;
+  const threshold=wasClosed ? .87 : .76;
+  for(const finger of fistFingers){
+    const root=joints[finger+'-finger-phalanx-proximal'];
+    const middle=joints[finger+'-finger-phalanx-intermediate'];
+    const end=joints[finger+'-finger-phalanx-distal'];
+    const tip=joints[finger+'-finger-tip'];
+    const length=root.distanceTo(middle)+middle.distanceTo(end)+end.distanceTo(tip);
+    if(length>.015&&root.distanceTo(tip)<threshold*length)curled++;
+  }
+  return curled>=3;
+}
+
 function createCockpit(){
   const cabin=new T.Group();
   const metal=new T.MeshStandardMaterial({color:0x252b3e,metalness:.48,roughness:.46});
@@ -731,6 +761,7 @@ function createCockpit(){
   const stickPosition=new T.Vector3(), handPosition=new T.Vector3(), grabOrigin=new T.Vector3();
   let grabbed=null;
   const gripStates=new Map();
+  const joints=Object.fromEntries(handJoints.map(name=>[name,new T.Vector3()]));
 
   const panel=document.createElement('canvas');
   panel.width=1024;panel.height=360;
@@ -738,6 +769,40 @@ function createCockpit(){
   const texture=new T.CanvasTexture(panel);texture.colorSpace=T.SRGBColorSpace;
   const display=mesh(cabin,new T.PlaneGeometry(.66,.232),new T.MeshBasicMaterial({map:texture}),-.17,-.273,-.95);
   display.rotation.x=-.20;
+  const exitCanvas=document.createElement('canvas');
+  exitCanvas.width=512;exitCanvas.height=192;
+  const exitInk=exitCanvas.getContext('2d');
+  const exitTexture=new T.CanvasTexture(exitCanvas);
+  exitTexture.colorSpace=T.SRGBColorSpace;
+  const exitButton=mesh(cabin,new T.PlaneGeometry(.25,.094),
+    new T.MeshBasicMaterial({map:exitTexture}),.42,-.295,-.85);
+  exitButton.rotation.x=-.20;
+  const exitRay=new T.Raycaster();
+  const exitSpacePosition=new T.Vector3(), exitDirection=new T.Vector3(), exitOrientation=new T.Quaternion();
+  let exitHovered=false;
+  function paintExit(highlighted){
+    exitHovered=highlighted;
+    exitInk.fillStyle=highlighted?'#285c6c':'#182a3d';
+    exitInk.fillRect(0,0,512,192);
+    exitInk.strokeStyle=highlighted?'#9efff7':'#7692a6';
+    exitInk.lineWidth=9;exitInk.strokeRect(5,5,502,182);
+    exitInk.fillStyle='#fff';exitInk.font='700 62px system-ui';
+    exitInk.textAlign='center';exitInk.fillText('Exit VR',256,103);
+    exitInk.font='32px system-ui';exitInk.fillText('Aim + pinch / trigger',256,155);
+    exitTexture.needsUpdate=true;
+  }
+  paintExit(false);
+  function aimedAtExit(frame,space,raySpace,origin){
+    const pose=raySpace&&frame.getPose(raySpace,space);
+    if(!pose)return false;
+    exitSpacePosition.copy(pose.transform.position).sub(origin);
+    cabin.localToWorld(exitSpacePosition);
+    exitOrientation.copy(pose.transform.orientation);
+    exitDirection.set(0,0,-1).applyQuaternion(exitOrientation).transformDirection(cabin.matrixWorld);
+    exitButton.updateWorldMatrix(false,false);
+    exitRay.set(exitSpacePosition,exitDirection);
+    return exitRay.intersectObject(exitButton,false).length>0;
+  }
   const eyeOffset=new T.Vector3(0,.32,.72);
   const reticle=new T.Group();
   const reticleMaterial=new T.MeshBasicMaterial({color:0xdbf8ff,opacity:.65,transparent:true,depthWrite:false});
@@ -764,47 +829,70 @@ function createCockpit(){
     ink.fillText(notes||'Hit notes to build your melody',36,112,952);
     ink.fillStyle='#8da1b8';ink.fillRect(36,136,952,2);
     ink.fillStyle='#e0e9f8';ink.font='29px system-ui';
-    ink.fillText('Thumbstick to steer  ·  Side grip near flight stick to grab',36,180,952);
-    ink.fillText('Trigger to fire  ·  Stick click to boost  ·  A / X to replay',36,222,952);
-    ink.fillText('Quest menu button to exit VR',36,264);
+    ink.fillText('Hands: close a fist over the stick and hold to steer',36,180,952);
+    ink.fillText('Free hand: pinch to fire · Open fist to release',36,222,952);
+    ink.fillText('Controllers: stick / side grip to steer · Trigger to fire',36,264,952);
     ink.fillStyle=available?'#7ff1ea':'#ffb36c';ink.font='600 30px system-ui';
     ink.fillText(status+(boosting?'   ·   BOOST':''),36,322,952);
     texture.needsUpdate=true;
   }
   function resetInput(){
     grabbed=null;gripStates.clear();
+    if(exitHovered)paintExit(false);
     for(const marker of handDots.values())marker.visible=false;
   }
   function sample(frame,space,origin){
     const input={x:0,y:0,fire:false,boost:false,replay:false};
     const sources=new Set();
     const active=frame?.session.visibilityState==='visible';
-    let near=false, heldSteering=null;
+    let nearHand=false, nearController=false, hoveringExit=false, heldSteering=null;
     for(const marker of handDots.values())marker.visible=false;
-    knob.getWorldPosition(stickPosition);cabin.worldToLocal(stickPosition);
+    stickPosition.copy(knob.position).applyEuler(pivot.rotation).add(pivot.position);
     for(const source of active?frame.session.inputSources:[]){
+      const hand=source.hand;
       const pad=source.gamepad;
-      if(pad?.mapping!=='xr-standard')continue;
+      if(!hand&&pad?.mapping!=='xr-standard')continue;
       sources.add(source);
-      const {axes,buttons}=pad;
-      const [x,y]=radialStick(axes[2]??0,-(axes[3]??0));
-      if(x*x+y*y>input.x*input.x+input.y*input.y){input.x=x;input.y=y}
-      input.fire ||= !!buttons[0]?.pressed;
-      input.boost ||= !!buttons[3]?.pressed;
-      input.replay ||= !!buttons[4]?.pressed;
-
-      const held=!!buttons[1]?.pressed;
-      const pressed=held&&!gripStates.get(source);
-      gripStates.set(source,held);
-      const pose=source.gripSpace&&frame.getPose(source.gripSpace,space);
-      if(!pose||(!held&&grabbed===source)){
-        if(grabbed===source)grabbed=null;
+      const previous=gripStates.get(source);
+      const aimingAtExit=source.targetRayMode==='tracked-pointer'&&aimedAtExit(frame,space,source.targetRaySpace,origin);
+      hoveringExit ||= aimingAtExit;
+      let held=false,pinching=false;
+      if(hand){
+        if(!positionHand(frame,space,hand,joints)){
+          if(grabbed===source)grabbed=null;
+          gripStates.delete(source);
+          continue;
+        }
+        held=readFist(joints,previous?.held);
+        handPosition.copy(joints.wrist).lerp(joints['middle-finger-phalanx-proximal'],.78).sub(origin);
+        const palmLength=joints.wrist.distanceTo(joints['middle-finger-phalanx-proximal']);
+        pinching=!held&&palmLength>.03&&joints['thumb-tip'].distanceTo(joints['index-finger-tip'])
+          <palmLength*(previous?.pinching ? .44 : .31);
+        if(grabbed!==source&&!aimingAtExit)input.fire ||= pinching;
+      }else{
+        const {axes,buttons}=pad;
+        const [x,y]=radialStick(axes[2]??0,-(axes[3]??0));
+        if(x*x+y*y>input.x*input.x+input.y*input.y){input.x=x;input.y=y}
+        input.fire ||= !aimingAtExit&&!!buttons[0]?.pressed;
+        input.boost ||= !!buttons[3]?.pressed;
+        input.replay ||= !!buttons[4]?.pressed;
+        held=!!buttons[1]?.pressed;
+        const pose=source.gripSpace&&frame.getPose(source.gripSpace,space);
+        if(!pose){
+          if(grabbed===source)grabbed=null;
+          gripStates.delete(source);
+          continue;
+        }
+        handPosition.copy(pose.transform.position).sub(origin);
       }
-      if(!pose)continue;
-      handPosition.copy(pose.transform.position).sub(origin);
+      gripStates.set(source,{held,pinching});
+      if(grabbed===source&&!held)grabbed=null;
       const distance=handPosition.distanceTo(stickPosition);
-      near ||= distance<.17;
-      if(!grabbed&&pressed&&distance<.17){
+      if(hand)nearHand ||= distance<.18;
+      else nearController ||= distance<.17;
+      // A newly tracked closed hand must open before it can take the stick.
+      const pressed=held&&(hand?previous?.held===false:!previous?.held);
+      if(!grabbed&&pressed&&distance<(hand ? .18 : .17)){
         grabbed=source;grabOrigin.copy(handPosition);
       }
       if(grabbed===source){
@@ -823,18 +911,20 @@ function createCockpit(){
     }
     for(const source of gripStates.keys())if(!sources.has(source))gripStates.delete(source);
     if(grabbed&&!sources.has(grabbed))grabbed=null;
-    if(heldSteering){
+    if(grabbed&&heldSteering){
       // The held stick owns steering even when both controller thumbsticks are moved.
       [input.x,input.y]=heldSteering;
     }
-    knob.material=grabbed?cyan:near?amber:trim;
+    if(hoveringExit!==exitHovered)paintExit(hoveringExit);
+    knob.material=grabbed?cyan:nearHand||nearController?amber:trim;
     pivot.rotation.x=-input.y*.4;
     pivot.rotation.z=-input.x*.4;
-    paint(grabbed?'Flight stick engaged':near?'Press side grip to grab the flight stick':
-      sources.size?'Flight ready':'Turn on your Quest controllers',!!sources.size,input.boost);
+    paint(grabbed?'Flight stick engaged':nearHand?'Open your hand, then make a fist over the stick':
+      nearController?'Press side grip to grab the flight stick':
+      sources.size?'Reach for the flight stick':'Enable hand tracking or pick up a controller',!!sources.size,input.boost);
     return input;
   }
-  return {cabin,eyeOffset,paint,resetInput,sample};
+  return {cabin,eyeOffset,paint,resetInput,sample,aimedAtExit};
 }
 
 function radialStick(x,y,deadZone=.18){
@@ -859,7 +949,7 @@ function setVRAvailable(available){for(const button of vrButtons)button.disabled
 async function checkVR(){
   const supported=await navigator.xr?.isSessionSupported('immersive-vr').catch(()=>false);
   setVRAvailable(!!supported);
-  showVRStatus(supported?'Quest controllers · seated cockpit flight':
+  showVRStatus(supported?'Quest hand tracking or controllers · seated cockpit flight':
     'Open the HTTPS page in Quest Browser for VR.');
 }
 async function enterFlightVR(){
@@ -868,16 +958,23 @@ async function enterFlightVR(){
   showVRStatus('Opening the cockpit…');
   let session;
   try{
-    session=await navigator.xr.requestSession('immersive-vr');
+    session=await navigator.xr.requestSession('immersive-vr',{optionalFeatures:['hand-tracking']});
     xrSession=session;
     session.addEventListener('end',()=>{
       if(xrSession!==session)return;
       xrSession=null;flight.cabin.visible=false;player.visible=true;
       flight.resetInput();frameTime=undefined;
-      setVRAvailable(true);showVRStatus('Quest controllers · seated cockpit flight');
+      setVRAvailable(true);showVRStatus('Quest hand tracking or controllers · seated cockpit flight');
       // Three restores the desktop render target in its session end handler.
       queueMicrotask(resize);
     },{once:true});
+    session.addEventListener('select',event=>{
+      const space=renderer.xr.getReferenceSpace();
+      if(xrSession===session&&seatCalibrated&&space&&
+        flight.aimedAtExit(event.frame,space,event.inputSource.targetRaySpace,seatOrigin)){
+        session.end().catch(error=>showVRStatus('Could not exit VR. '+error.message));
+      }
+    });
     await renderer.xr.setSession(session);
     if(xrSession!==session)return;
     renderer.xr.getReferenceSpace().addEventListener('reset',()=>{seatCalibrated=false;flight.resetInput()});
